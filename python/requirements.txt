@@ -1,0 +1,17 @@
+# Gate Watcher Python Dependencies
+# Install with: pip install -r requirements.txt
+#
+# Note on face_recognition:
+#   It requires cmake and dlib to be installed first.
+#   On Ubuntu/Debian:  sudo apt install build-essential cmake
+#   On macOS:          brew install cmake
+#   Then:              pip install dlib face_recognition
+#
+# For headless servers (no display): use opencv-python-headless
+# For local dev with a monitor:      use opencv-python
+
+face_recognition==1.3.0
+opencv-python==4.10.0.82   # swap for opencv-python-headless on servers
+numpy==1.26.4
+requests==2.31.0
+Pillow==10.3.0

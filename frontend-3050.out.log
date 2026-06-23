@@ -1,0 +1,13 @@
+▲ Next.js 16.2.7 (Turbopack)
+- Local:         http://localhost:3050
+- Network:       http://192.168.1.46:3050
+- Environments: .env.local
+✓ Ready in 1024ms
+Creating turbopack project {
+  dir: 'C:\\Users\\Sheik\\Desktop\\hostel-gate-system\\frontend',
+  testMode: true
+}
+
+○ Compiling / ...
+ GET / 200 in 4.0s (next.js: 3.8s, application-code: 256ms)
+ GET / 200 in 89ms (next.js: 6ms, application-code: 83ms)

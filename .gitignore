@@ -1,0 +1,31 @@
+# Environment files — NEVER commit these
+**/.env
+**/.env.local
+!**/.env.example
+!**/.env.local.example
+python/known_faces.json
+
+# Node
+node_modules/
+server/node_modules/
+npm-debug.log*
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+.venv/
+venv/
+gate_watcher.log
+*-local.out.log
+*-local.err.log
+*-local.log
+
+# Student photos (large binary files — manage separately)
+python/student_photos/
+
+# OS
+.DS_Store
+Thumbs.db

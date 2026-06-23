@@ -1,0 +1,15 @@
+
+╔══════════════════════════════════════════════════════╗
+║      Smart Hostel Gate Server — Running              ║
+╠══════════════════════════════════════════════════════╣
+║  HTTP  : http://localhost:5050                       ║
+║  Health: http://localhost:5050/health                ║
+║  Gate  : POST http://localhost:5050/api/attendance/gate-scan
+╚══════════════════════════════════════════════════════╝
+  
+[0mGET /health [32m200[0m 3.960 ms - 117[0m
+[0mGET /health [32m200[0m 1.517 ms - 118[0m
+[0mPOST /api/attendance/demo-scan [32m200[0m 21.927 ms - 324[0m
+[0mGET /api/attendance/today?limit=5 [32m200[0m 309.817 ms - 57[0m
+[0mGET /api/attendance/occupancy [32m200[0m 299.654 ms - 24[0m
+[0mGET /api/accounts/summary [32m200[0m 2487.613 ms - 139[0m
