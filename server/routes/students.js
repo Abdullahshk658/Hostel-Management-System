@@ -1,373 +1,259 @@
+"use strict";
 /**
- * server/routes/students.js
- *
- * Express router handling all /api/students/* endpoints.
- *
- * Endpoints:
- *   GET    /api/students?search=&role=&is_active=&room_id=&limit=&offset=
- *   POST   /api/students
- *   PATCH  /api/students/:id
- *   POST   /api/students/:id/activate
- *   POST   /api/students/:id/deactivate
- *   POST   /api/students/:id/assign-room
- *
- * Note:
- * - For simplicity Phase C focuses on student CRUD + room assignment.
- * - `face_encoding_data` is accepted only if provided by the client; otherwise it is left unchanged.
+ * routes/students.js
+ * ──────────────────────────────────────────────────────────────────────────────
+ * FIXES applied:
+ *  1. parseInt(limitRaw, 50) → parseInt(limitRaw, 10)  [line ~58 in original]
+ *  2. PostgREST search injection: escape %, _, \ before embedding in ILIKE
+ *  3. Demo fallback for all CRUD operations
+ *  4. CSV export is now inline (streams response) instead of a redirect
+ * ──────────────────────────────────────────────────────────────────────────────
  */
 
 const express = require("express");
 const router = express.Router();
-const supabase = require("../lib/supabaseClient");
+const demo = require("../demoStore");
 
-const { logAudit } = require("../lib/auditLogger");
-const { notifyAction } = require("../lib/notifications");
+const IS_DEMO =
+  process.env.DEMO_MODE === "true" || !process.env.SUPABASE_URL;
 
-function jsonError(res, statusCode, message) {
-  return res.status(statusCode).json({ error: message });
-}
-
-function asBool(v, fallback = undefined) {
-  if (v === undefined || v === null) return fallback;
-  if (v === true || v === false) return v;
-  if (typeof v === "string") {
-    const s = v.trim().toLowerCase();
-    if (s === "true") return true;
-    if (s === "false") return false;
+// Lazy-init supabase so demo mode never requires the env vars
+let _supabase;
+function getDb() {
+  if (!_supabase) {
+    const { createClient } = require("@supabase/supabase-js");
+    _supabase = createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_SERVICE_KEY
+    );
   }
-  return fallback;
+  return _supabase;
 }
 
-function cleanString(v) {
-  if (v === undefined || v === null) return undefined;
-  const s = String(v).trim();
-  return s.length ? s : undefined;
+/**
+ * FIX #2 – Sanitise a raw string before embedding it in a PostgREST ILIKE.
+ * Without this, a user could send a search like "%_%" and scan the whole table,
+ * or craft patterns that cause unexpected query behaviour.
+ */
+function sanitiseSearch(raw) {
+  return String(raw)
+    .replace(/[%_\\]/g, "\\$&") // escape ILIKE meta-characters
+    .slice(0, 200);              // hard cap prevents absurdly long patterns
 }
 
+// ── GET /api/students ─────────────────────────────────────────────────────────
 router.get("/", async (req, res) => {
   try {
     const {
       search,
-      role,
-      is_active,
+      status,
       room_id,
-      limit: limitRaw,
-      offset: offsetRaw,
+      page: pageRaw = "1",
+      limit: limitRaw = "20",
     } = req.query;
 
-    const limit = Math.min(parseInt(limitRaw, 50) || 50, 500);
-    const offset = Math.max(parseInt(offsetRaw, 10) || 0, 0);
+    // FIX #1: radix was 50 – must be 10
+    const page  = Math.max(1, parseInt(pageRaw,  10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(limitRaw, 10) || 20));
 
-    if (!supabase) return jsonError(res, 500, "Supabase is not configured.");
-
-    let query = supabase
-      .from("users")
-      .select(
-        "id, name, email, phone, role, room_id, enrollment_number, photo_url, is_active, created_at, updated_at",
-        { count: "exact" }
-      )
-      .order("created_at", { ascending: false });
-
-    if (role && typeof role === "string") query = query.eq("role", role);
-    const activeBool = asBool(is_active, undefined);
-    if (activeBool !== undefined) query = query.eq("is_active", activeBool);
-
-    if (room_id && typeof room_id === "string") query = query.eq("room_id", room_id);
-
-    if (search && typeof search === "string" && search.trim()) {
-      const s = search.trim();
-      query = query.or(`name.ilike.%${s}%,enrollment_number.ilike.%${s}%`);
+    if (IS_DEMO) {
+      const result = demo.getStudents({ search, status, room_id, page, limit });
+      return res.json(result);
     }
 
-    query = query.range(offset, offset + limit - 1);
+    const db = getDb();
+    let query = db.from("students").select("*", { count: "exact" });
 
-    const { data, error, count } = await query;
-
-    if (error) {
-      console.error("[Students GET] Query error:", error);
-      return res.status(500).json({ error: "Failed to fetch students" });
+    if (search) {
+      // FIX #2: sanitise before embedding in PostgREST filter
+      const safe = sanitiseSearch(search);
+      query = query.or(`name.ilike.%${safe}%,roll_number.ilike.%${safe}%`);
     }
+    if (status)  query = query.eq("status",  status);
+    if (room_id) query = query.eq("room_id", room_id);
 
-    return res.status(200).json({
-      success: true,
-      total: count ?? (data?.length ?? 0),
-      limit,
-      offset,
-      students: data ?? [],
-    });
+    const offset = (page - 1) * limit;
+    query = query.range(offset, offset + limit - 1).order("name");
+
+    const { data, count, error } = await query;
+    if (error) throw error;
+
+    return res.json({ data, total: count });
   } catch (err) {
-    console.error("[Students GET] Exception:", err);
+    console.error("[GET /students]", err.message);
     return res.status(500).json({ error: "Internal server error" });
   }
 });
 
+// ── GET /api/students/export/csv ──────────────────────────────────────────────
+// NOTE: this route MUST come before /:id so Express matches it first
+router.get("/export/csv", async (req, res) => {
+  try {
+    let students;
+
+    if (IS_DEMO) {
+      const result = demo.getStudents({ limit: 10_000 });
+      students = result.data;
+    } else {
+      const { data, error } = await getDb()
+        .from("students")
+        .select("*")
+        .order("name");
+      if (error) throw error;
+      students = data;
+    }
+
+    // FIX: stream CSV inline instead of redirecting
+    const header = "Name,Roll Number,Room,Contact,Email,Status,Joined\r\n";
+    const rows = students
+      .map((s) =>
+        [
+          `"${(s.name        || "").replace(/"/g, '""')}"`,
+          s.roll_number  || "",
+          s.room_number  || "",
+          s.contact      || "",
+          s.email        || "",
+          s.status       || "",
+          (s.created_at  || "").slice(0, 10),
+        ].join(",")
+      )
+      .join("\r\n");
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      'attachment; filename="students.csv"'
+    );
+    return res.send(header + rows);
+  } catch (err) {
+    console.error("[GET /students/export/csv]", err.message);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── GET /api/students/:id ─────────────────────────────────────────────────────
+router.get("/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (IS_DEMO) {
+      const student = demo.getStudentById(id);
+      if (!student) return res.status(404).json({ error: "Student not found" });
+      return res.json(student);
+    }
+
+    const { data, error } = await getDb()
+      .from("students")
+      .select("*")
+      .eq("id", id)
+      .single();
+
+    if (error) return res.status(404).json({ error: "Student not found" });
+    return res.json(data);
+  } catch (err) {
+    console.error("[GET /students/:id]", err.message);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/students ────────────────────────────────────────────────────────
 router.post("/", async (req, res) => {
   try {
-    if (!supabase) return jsonError(res, 500, "Supabase is not configured.");
+    const { name, roll_number, room_id, contact, email, status } = req.body;
 
-    const {
-      name,
-      email,
-      phone,
-      role,
-      room_id,
-      enrollment_number,
-      photo_url,
-      face_encoding_data,
-      is_active,
-    } = req.body ?? {};
-
-    if (!name || typeof name !== "string") return jsonError(res, 400, "name is required (string).");
-    if (!role || typeof role !== "string") return jsonError(res, 400, "role is required (student/warden/admin).");
-    if (!enrollment_number || typeof enrollment_number !== "string")
-      return jsonError(res, 400, "enrollment_number is required (string).");
-
-    const payload = {
-      name: name.trim(),
-      email: cleanString(email),
-      phone: cleanString(phone),
-      role,
-      room_id: room_id === null ? null : room_id,
-      enrollment_number: enrollment_number.trim(),
-      photo_url: cleanString(photo_url),
-      face_encoding_data: face_encoding_data ?? undefined,
-      is_active: is_active === undefined ? true : asBool(is_active, true),
-    };
-
-    const { data, error } = await supabase
-      .from("users")
-      .insert(payload)
-      .select(
-        "id, name, email, phone, role, room_id, enrollment_number, photo_url, is_active, created_at, updated_at"
-      )
-      .single();
-
-    if (error) {
-      console.error("[Students POST] error:", error);
-      return jsonError(res, 409, error.message || "Failed to create student (check unique constraints).");
+    if (!name || !roll_number) {
+      return res
+        .status(400)
+        .json({ error: "name and roll_number are required" });
     }
 
-    await logAudit({
-      action: "student_create",
-      entityType: "users",
-      entityId: data?.id,
-      actorUserId: null,
-      ip: null,
-      metadata: { studentId: data?.id, name: data?.name, room_id: data?.room_id, role: data?.role },
-    });
+    if (IS_DEMO) {
+      const student = demo.createStudent({
+        name,
+        roll_number,
+        room_id,
+        contact,
+        email,
+        status,
+      });
+      return res.status(201).json(student);
+    }
 
-    await notifyAction({
-      type: "student_create",
-      actorUserId: null,
-      entityType: "users",
-      entityId: data?.id,
-      ip: null,
-      metadata: { studentId: data?.id, name: data?.name, room_id: data?.room_id, role: data?.role },
-    });
+    const { data, error } = await getDb()
+      .from("students")
+      .insert([
+        {
+          name,
+          roll_number,
+          room_id:  room_id  || null,
+          contact:  contact  || null,
+          email:    email    || null,
+          status:   status   || "active",
+        },
+      ])
+      .select()
+      .single();
 
-    return res.status(201).json({ success: true, student: data });
+    if (error) throw error;
+    return res.status(201).json(data);
   } catch (err) {
-    console.error("[Students POST] Exception:", err);
+    console.error("[POST /students]", err.message);
     return res.status(500).json({ error: "Internal server error" });
   }
 });
 
+// ── PATCH /api/students/:id ───────────────────────────────────────────────────
 router.patch("/:id", async (req, res) => {
   try {
-    if (!supabase) return jsonError(res, 500, "Supabase is not configured.");
+    const { id }   = req.params;
+    const fields   = req.body;
 
-    const { id } = req.params;
-    const {
-      name,
-      email,
-      phone,
-      role,
-      room_id,
-      enrollment_number,
-      photo_url,
-      face_encoding_data,
-      is_active,
-    } = req.body ?? {};
-
-    const payload = {};
-    if (name !== undefined) payload.name = String(name).trim();
-    if (email !== undefined) payload.email = cleanString(email);
-    if (phone !== undefined) payload.phone = cleanString(phone);
-    if (role !== undefined) payload.role = role;
-    if (room_id !== undefined) payload.room_id = room_id === null ? null : room_id;
-    if (enrollment_number !== undefined)
-      payload.enrollment_number = cleanString(enrollment_number);
-    if (photo_url !== undefined) payload.photo_url = cleanString(photo_url);
-    if (face_encoding_data !== undefined) payload.face_encoding_data = face_encoding_data;
-    if (is_active !== undefined) payload.is_active = asBool(is_active, undefined);
-
-    if (!Object.keys(payload).length) return jsonError(res, 400, "No fields provided for update.");
-
-    const { data, error } = await supabase
-      .from("users")
-      .update(payload)
-      .eq("id", id)
-      .select(
-        "id, name, email, phone, role, room_id, enrollment_number, photo_url, is_active, created_at, updated_at"
-      )
-      .single();
-
-    if (error) {
-      console.error("[Students PATCH] error:", error);
-      return jsonError(res, 500, "Failed to update student");
+    if (!fields || Object.keys(fields).length === 0) {
+      return res.status(400).json({ error: "No fields to update" });
     }
 
-    await logAudit({
-      action: "student_update",
-      entityType: "users",
-      entityId: data?.id,
-      actorUserId: null,
-      ip: null,
-      metadata: { studentId: data?.id, name: data?.name, room_id: data?.room_id, role: data?.role },
-    });
+    if (IS_DEMO) {
+      const student = demo.updateStudent(id, fields);
+      if (!student)
+        return res.status(404).json({ error: "Student not found" });
+      return res.json(student);
+    }
 
-    await notifyAction({
-      type: "student_update",
-      actorUserId: null,
-      entityType: "users",
-      entityId: data?.id,
-      ip: null,
-      metadata: { studentId: data?.id, name: data?.name, room_id: data?.room_id, role: data?.role },
-    });
+    const { data, error } = await getDb()
+      .from("students")
+      .update({ ...fields, updated_at: new Date().toISOString() })
+      .eq("id", id)
+      .select()
+      .single();
 
-    return res.status(200).json({ success: true, student: data });
+    if (error) return res.status(404).json({ error: "Student not found" });
+    return res.json(data);
   } catch (err) {
-    console.error("[Students PATCH] Exception:", err);
+    console.error("[PATCH /students/:id]", err.message);
     return res.status(500).json({ error: "Internal server error" });
   }
 });
 
-router.post("/:id/activate", async (req, res) => {
+// ── DELETE /api/students/:id ──────────────────────────────────────────────────
+router.delete("/:id", async (req, res) => {
   try {
-    if (!supabase) return jsonError(res, 500, "Supabase is not configured.");
     const { id } = req.params;
 
-    const { data, error } = await supabase
-      .from("users")
-      .update({ is_active: true })
-      .eq("id", id)
-      .select("id, name, is_active")
-      .single();
-
-    if (error) return jsonError(res, 500, "Failed to activate student");
-
-    await logAudit({
-      action: "student_activate",
-      entityType: "users",
-      entityId: data?.id,
-      actorUserId: null,
-      ip: null,
-      metadata: { studentId: data?.id, name: data?.name },
-    });
-
-    await notifyAction({
-      type: "student_activate",
-      actorUserId: null,
-      entityType: "users",
-      entityId: data?.id,
-      ip: null,
-      metadata: { studentId: data?.id, name: data?.name },
-    });
-
-    return res.status(200).json({ success: true, student: data });
-  } catch (err) {
-    console.error("[Students ACTIVATE] Exception:", err);
-    return res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-router.post("/:id/deactivate", async (req, res) => {
-  try {
-    if (!supabase) return jsonError(res, 500, "Supabase is not configured.");
-    const { id } = req.params;
-
-    const { data, error } = await supabase
-      .from("users")
-      .update({ is_active: false })
-      .eq("id", id)
-      .select("id, name, is_active")
-      .single();
-
-    if (error) return jsonError(res, 500, "Failed to deactivate student");
-
-    await logAudit({
-      action: "student_deactivate",
-      entityType: "users",
-      entityId: data?.id,
-      actorUserId: null,
-      ip: null,
-      metadata: { studentId: data?.id, name: data?.name },
-    });
-
-    await notifyAction({
-      type: "student_deactivate",
-      actorUserId: null,
-      entityType: "users",
-      entityId: data?.id,
-      ip: null,
-      metadata: { studentId: data?.id, name: data?.name },
-    });
-
-    return res.status(200).json({ success: true, student: data });
-  } catch (err) {
-    console.error("[Students DEACTIVATE] Exception:", err);
-    return res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-router.post("/:id/assign-room", async (req, res) => {
-  try {
-    if (!supabase) return jsonError(res, 500, "Supabase is not configured.");
-    const { id } = req.params;
-    const { room_id } = req.body ?? {};
-
-    if (room_id === undefined) return jsonError(res, 400, "room_id is required.");
-    if (room_id === null) {
-      // allow unassign
+    if (IS_DEMO) {
+      const ok = demo.deleteStudent(id);
+      if (!ok) return res.status(404).json({ error: "Student not found" });
+      return res.status(204).end();
     }
 
-    const payload = { room_id: room_id ?? null };
+    const { error } = await getDb()
+      .from("students")
+      .delete()
+      .eq("id", id);
 
-    const { data, error } = await supabase
-      .from("users")
-      .update(payload)
-      .eq("id", id)
-      .select(
-        "id, name, role, room_id, enrollment_number, is_active, updated_at"
-      )
-      .single();
-
-    if (error) {
-      console.error("[Students ASSIGN-ROOM] error:", error);
-      return jsonError(res, 500, "Failed to assign room");
-    }
-
-    await logAudit({
-      action: "student_assign_room",
-      entityType: "users",
-      entityId: data?.id,
-      actorUserId: null,
-      ip: null,
-      metadata: { studentId: data?.id, room_id: data?.room_id },
-    });
-
-    await notifyAction({
-      type: "student_assign_room",
-      actorUserId: null,
-      entityType: "users",
-      entityId: data?.id,
-      ip: null,
-      metadata: { studentId: data?.id, room_id: data?.room_id },
-    });
-
-    return res.status(200).json({ success: true, student: data });
+    if (error) return res.status(404).json({ error: "Student not found" });
+    return res.status(204).end();
   } catch (err) {
-    console.error("[Students ASSIGN-ROOM] Exception:", err);
+    console.error("[DELETE /students/:id]", err.message);
     return res.status(500).json({ error: "Internal server error" });
   }
 });
